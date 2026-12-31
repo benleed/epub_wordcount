@@ -203,31 +203,59 @@
   /* Look for the classic PDF footnote block: a run of lines at the foot of the page, usually in
      smaller type, often numbered and set apart from the body by a gap. Nothing is removed here;
      the character range of the run is returned so the reader can decide. */
+  /* opts.bodySize overrides the page's own dominant size (detectDocumentNotes passes the book's
+     body size, so a page that is mostly notes still sees them as small type). opts.continuesNotes
+     says the previous page ended in a run of notes, so notes at the top of this page carry on. */
   function detectPageNotes(page, opts) {
     const options = opts || {};
     const lines = (page.lines || []).filter(line => line.text);
-    const bodySize = page.bodySize || 0;
-    if (lines.length < 3 || !bodySize) return { candidates:[], reason:null };
+    const bodySize = options.bodySize || page.bodySize || 0;
+    if (lines.length < 2 || !bodySize) return { candidates:[], reason:null };
     const sizeDrop = options.sizeDrop == null ? 0.94 : options.sizeDrop;
+    const continues = !!options.continuesNotes;
     const isSmall = line => line.size > 0 && line.size <= bodySize * sizeDrop;
-    const noteLike = line => isSmall(line) || isMarkerLine(line.text) || isMarkerOnly(line.text) || hasBacklink(line.text);
+    const isNumbered = line => isMarkerLine(line.text) || isMarkerOnly(line.text);
+    // Notes are never set larger than the body ("1. Second Peter" in heading type is a heading).
+    const isLarge = line => line.size > bodySize * 1.08;
+    const noteLike = line => !isLarge(line) && (isSmall(line) || isNumbered(line) || hasBacklink(line.text));
+    // Block quotes are often set in the same small type as notes, but they are indented from
+    // the text's left margin, while notes start at it. Measured against the body-size lines.
+    const left = leftMargin(lines.filter(line => !isSmall(line)).length >= 3 ? lines.filter(line => !isSmall(line)) : lines);
+    const indent = Math.max(4, bodySize * 0.6);
+    const isIndented = line => left != null && Number.isFinite(line.x) && line.x >= left + indent;
+    const isQuoteLine = line => isIndented(line) && !isNumbered(line) && !hasBacklink(line.text);
     const heights = lines.map(line => line.y);
     const lowest = Math.min(...heights), highest = Math.max(...heights);
     const span = Math.max(1, highest - lowest);
     const pitch = lines.length > 1 ? span / (lines.length - 1) : span;
     let start = lines.length;
     for (let index = lines.length - 1; index >= 0 && noteLike(lines[index]); index--) start = index;
-    if (start >= lines.length) return { candidates:[], reason:null };
+    // An indented quotation at the foot of the page is body text, not the start of the notes.
+    if (!continues || start > 0) while (start < lines.length && isQuoteLine(lines[start])) start++;
+    // Endnotes that run on from the previous page and stop part way down this one (the next
+    // section starts below them). Two or more small-type lines, so a running head does not count.
+    const leading = [];
+    if (continues && start > 0) {
+      for (let index = 0; index < start && isSmall(lines[index]); index++) leading.push(lines[index]);
+      if (leading.length < 2 || leading.length >= start || leading.reduce((sum, line) => sum + countWords(line.text), 0) < 8 || leading.every(isQuoteLine)) leading.length = 0;
+    }
+    const leadingCandidate = leading.length ? lineRunCandidate(leading, "medium") : null;
+    const onlyLeading = () => leadingCandidate ? { candidates:[leadingCandidate], reason:"continues the notes from the previous page" } : { candidates:[], reason:null };
+    if (start >= lines.length) return onlyLeading();
     const run = lines.slice(start);
     const runTop = Math.max(...run.map(line => line.y));
     const bottomFraction = (runTop - lowest) / span;
     const smallRatio = run.filter(isSmall).length / run.length;
     const markerRatio = run.filter(line => isMarkerLine(line.text) || isMarkerOnly(line.text)).length / run.length;
     const backlink = run.some(line => hasBacklink(line.text));
-    const gap = start > 0 ? lines[start].y - lines[start - 1].y : pitch;
+    // PDF y grows upwards, so the line above the run has the larger baseline.
+    const gap = start > 0 ? lines[start - 1].y - lines[start].y : pitch;
     const wordCount = run.reduce((sum, line) => sum + countWords(line.text), 0);
     // A one or two word line at the foot of a page is a page number or running head, not a note.
-    if (wordCount < 3) return { candidates:[], reason:null };
+    if (wordCount < 3) return onlyLeading();
+    // Body-size text that merely starts with a number ("100 to 1, then…") needs more than one
+    // numbered line, or a back-reference, before it reads as a note.
+    if (!run.some(isSmall) && !backlink && run.filter(isNumbered).length < 2) return onlyLeading();
     let score = 0;
     if (start > 0) score += 1;
     if (bottomFraction <= 0.45) score += 1;
@@ -239,22 +267,73 @@
     if (start > 0 && gap >= pitch * 1.35) score += 1;
     if (wordCount >= 3 && wordCount <= 2600) score += 1;
     if (start === 0 && smallRatio >= 0.6 && markerRatio >= 0.4) score += 2;    // a whole page of notes
+    // A whole page of small type with at least one numbered note in it: long endnotes leave few
+    // numbered lines, so the marker share above is too strict for them.
+    if (start === 0 && smallRatio >= 0.9 && markerRatio > 0 && markerRatio < 0.4) score += 1;
+    if (start === 0 && continues && smallRatio >= 0.6) score += 3;            // notes carry on from the last page
     if (smallRatio < 0.2 && !backlink && markerRatio < 0.25) score -= 2;       // no real note signal
     const confidence = score >= 6 ? "high" : score >= 4 ? "medium" : null;
-    if (!confidence) return { candidates:[], reason:null };
+    if (!confidence) return onlyLeading();
     const reasons = [];
+    if (start === 0 && continues) reasons.push("continues the notes from the previous page");
     if (smallRatio >= 0.5) reasons.push("smaller type");
     if (bottomFraction <= 0.45) reasons.push("foot of the page");
     if (start > 0 && gap >= pitch * 1.35) reasons.push("set apart from the body");
     if (markerRatio >= 0.25) reasons.push("numbered note lines");
     if (backlink) reasons.push("back-references to the text");
+    if (leadingCandidate) reasons.unshift("continues the notes from the previous page");
+    return {
+      candidates:[leadingCandidate, lineRunCandidate(run, confidence)].filter(Boolean),
+      reason: reasons.join(", ") || "possible note text"
+    };
+  }
+  function lineRunCandidate(run, confidence) {
     const first = run[0], last = run[run.length - 1];
     const startOffset = first.start == null ? 0 : first.start;
     const endOffset = last.end == null ? startOffset + last.text.length : last.end;
-    return {
-      candidates:[{ start:startOffset, end:endOffset, text:run.map(line => line.text).join("\n"), confidence }],
-      reason: reasons.join(", ") || "possible note text"
-    };
+    return { start:startOffset, end:endOffset, text:run.map(line => line.text).join("\n"), confidence };
+  }
+  // The x position most text starts at (weighted by text length), i.e. the text's left margin.
+  function leftMargin(lines) {
+    const weights = new Map();
+    (lines || []).forEach(line => {
+      if (!line.text || !Number.isFinite(line.x)) return;
+      const key = Math.round(line.x);
+      weights.set(key, (weights.get(key) || 0) + line.text.length);
+    });
+    let best = null, bestWeight = -1;
+    weights.forEach((weight, key) => { if (weight > bestWeight) { bestWeight = weight; best = key; } });
+    return best;
+  }
+  // The book's dominant glyph size, weighted by how much text is set in it.
+  function documentBodySize(pages) {
+    const weights = new Map();
+    (pages || []).forEach(page => (page.lines || []).forEach(line => {
+      if (!line.text || !(line.size > 0)) return;
+      const key = Math.round(line.size * 2) / 2;
+      weights.set(key, (weights.get(key) || 0) + line.text.length);
+    }));
+    let best = 0, bestWeight = -1;
+    weights.forEach((weight, key) => { if (weight > bestWeight) { bestWeight = weight; best = key; } });
+    return best;
+  }
+  /* Run detectPageNotes over a whole book. Two things a single page cannot see:
+     - "small" is measured against the book's body size as well as the page's, so a page that
+       is mostly endnotes does not take the notes' size as its own body size;
+     - endnotes that run across pages: when a page ends in notes, the next page is told so
+       and a page (or the top of a page) of note-sized text is treated as the same notes. */
+  function detectDocumentNotes(pages, opts) {
+    const docBody = documentBodySize(pages);
+    let continuesNotes = false;
+    return (pages || []).map(page => {
+      const bodySize = Math.max(page.bodySize || 0, docBody || 0);
+      const found = detectPageNotes(page, { ...(opts || {}), bodySize, continuesNotes });
+      const lines = (page.lines || []).filter(line => line.text);
+      const last = lines[lines.length - 1];
+      // Notes carry on only if a flagged run reaches the page's last line.
+      continuesNotes = !!last && found.candidates.some(candidate => candidate.end >= (last.end == null ? candidate.end : last.end));
+      return found;
+    });
   }
   // Roll up what was found so the UI can describe it in one line.
   function summarize(items) {
@@ -276,6 +355,6 @@
     isMarkerLine, isStrongMarkerLine, isMarkerOnly, isBacklinkLine, hasBacklink, isNotesHeading,
     looksLikeNotesName, looksLikeFrontMatterName, isShort,
     splitLines, mergeRanges, removeRanges,
-    analyzeMarkup, fileNoteReason, detectPageNotes, summarize
+    analyzeMarkup, fileNoteReason, detectPageNotes, detectDocumentNotes, documentBodySize, summarize
   };
 });

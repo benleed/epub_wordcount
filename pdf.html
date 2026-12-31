@@ -383,8 +383,11 @@
     // ---- footnotes: detect, review, remove ----
     function detectNotes() {
       if (!Notes) { state.noteSummary = null; return; }
-      state.pages.forEach(page => {
-        const found = state.detectNotes ? Notes.detectPageNotes(page) : { candidates:[], reason:null };
+      // Whole-book pass: notes are judged against the book's body size, and endnotes that run
+      // across pages are followed from one page to the next.
+      const results = state.detectNotes ? (Notes.detectDocumentNotes ? Notes.detectDocumentNotes(state.pages) : state.pages.map(page => Notes.detectPageNotes(page))) : [];
+      state.pages.forEach((page, index) => {
+        const found = results[index] || { candidates:[], reason:null };
         page.notes = found.candidates.map(candidate => ({ ...candidate, reason:found.reason }));
         page.notes.forEach(note => { note.removed = false; });
         refreshNoteWords(page);

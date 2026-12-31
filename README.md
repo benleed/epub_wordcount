@@ -142,7 +142,19 @@ baseline position and glyph height, then a run of trailing lines is flagged when
 several of these hold: smaller type than the page's dominant size, positioned in
 the lower part of the page, set apart from the body by a larger gap, numbered
 like notes, or containing back-references. A page that is entirely note-like is
-flagged as a whole. PDF text extraction is an estimate, so treat this as a
+flagged as a whole. The detector also looks across the whole book, not one page at a time:
+
+- "smaller type" is judged against the book's body size as well as the page's,
+  so a page that is mostly notes (chapter endnotes in a calibre-converted PDF,
+  for example) doesn't take the note size as its own body size;
+- when a page ends in notes, the next page is told so, and a page of note-sized
+  text (or a run of it at the top of the page) is flagged as the same notes even
+  when it has few numbered lines, because long endnotes run across pages;
+- small-type lines indented from the text margin with no note number are
+  treated as block quotations, not notes, and lines set larger than the body
+  (headings) never start a note run.
+
+PDF text extraction is an estimate, so treat this as a
 review list: ruled-off footnotes set in body-sized type (no visual gap) can only
 be caught by the weaker signals, and a stray line of small type at the foot of
 a page (an imprint, a page number) may be flagged.
